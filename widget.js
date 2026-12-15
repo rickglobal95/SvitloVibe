@@ -163,7 +163,9 @@ function addSample(past, x) {
     const d = past.days[dayKey(past.at)]
     past.kw.forEach((kw, i) => { d.sum[i] += kw * gap / HOUR })
     if (past.cut && !past.cut.to) past.cut.kwh += past.load / 1000 * gap / HOUR
+    if (past.fill && !past.fill.to) past.fill.kwh += past.charge / 1000 * gap / HOUR
   }
+  if (gap > 20 * MIN) countFill(past, past.at, false) // nobody knows what happened in between
   const d = past.days[dayKey(x.at)] || (past.days[dayKey(x.at)] = { sum: [0, 0], total: [null, null] })
   ;[x.bought, x.drawn].forEach((v, i) => { if (v > 0) d.total[i] = v })
   const load = x.load || 0, charge = x.charge || 0
@@ -174,7 +176,9 @@ function addSample(past, x) {
     past.turns.push([t, x.gridOn])
     countCut(past, t, x.gridOn)
   }
+  countFill(past, x.at - (gap <= 20 * MIN ? gap / 2 : 0), x.gridOn && charge > CHARGING)
   past.load = load
+  past.charge = charge
   past.on = x.gridOn
   past.at = x.at
 }
@@ -187,6 +191,20 @@ function countCut(past, t, on) {
   } else if (c) {
     c.to = t
     if (c.last && t - c.from < 12 * MIN) past.cut = c.last
+  }
+}
+// The charge of now, or the last one. Pauses of less than 12 minutes do not end it, and top-ups of a full battery do not count.
+const CHARGING = 150, TOP_UP = 0.2 // W, kWh
+function countFill(past, t, on) {
+  const c = past.fill
+  if (on) {
+    if (!c || c.to) {
+      if (c && t - c.to < 12 * MIN) c.to = null
+      else past.fill = { from: t, to: null, kwh: 0, last: c ? { ...c, last: null } : null }
+    }
+  } else if (c && !c.to) {
+    c.to = t
+    if (c.kwh < TOP_UP) past.fill = c.last
   }
 }
 // Reads what is new since the last time. The first time it reads the whole month, in parts: a widget has little
@@ -298,12 +316,30 @@ function powerState(s, st, now) {
   return { kind: "on", on: true, label: "Power on", hero: "No cuts", sub: s.knownUntil > day.end ? "also tomorrow" : "until 24:00" }
 }
 
+// How a battery fills, fitted to 35 days of charging: a steady speed up to 97%, then about 7 minutes for each 1%.
+const CHARGE_LOSS = 1.05, SLOW_FROM = 97, SLOW_STEP = 7 * MIN
+function charging(soc, watt, kwh) {
+  const fill = (from, to) => Math.max(0, to - from) / 100 * kwh * CHARGE_LOSS * 1000 / watt * HOUR
+  const knee = Math.max(soc, SLOW_FROM), steady = fill(soc, SLOW_FROM), slow = Math.max((100 - knee) * SLOW_STEP, fill(knee, 100))
+  return {
+    toFull: steady + slow,
+    levelAfter: ms => (ms >= steady + slow ? 100 : ms > steady ? knee + (100 - knee) * (ms - steady) / slow : soc + (SLOW_FROM - soc) * ms / steady),
+  }
+}
 function batteryState(st, a, p, now) {
   if (!st || st.soc === null || st.load === null) return null
   const kwh = Math.max(0, st.soc - a.reserve) / 100 * a.batteryKwh
-  const left = kwh * 1000 / (st.load * LOAD_FACTOR + INVERTER_W) * HOUR
+  const lastsFrom = k => k * 1000 / (st.load * LOAD_FACTOR + INVERTER_W) * HOUR, left = lastsFrom(kwh)
+  if (p.on && st.charge > CHARGING && st.soc < 100) {
+    const c = charging(st.soc, st.charge, a.batteryKwh), full = Math.max(now, st.at + c.toFull)
+    if (p.kind !== "on" || !p.next) return { kwh, left, ok: true, charging: st.charge, fullAt: full, atCut: null }
+    // Green if the battery will hold the next cut with the charge that it has by then.
+    const level = c.levelAfter(p.next.start - st.at), ok = lastsFrom(Math.max(0, level - a.reserve) / 100 * a.batteryKwh) >= p.next.end - p.next.start
+    return { kwh, left, ok, charging: st.charge, fullAt: full, atCut: level < 99.5 ? Math.round(level) : null }
+  }
   const ok = p.kind === "off" ? now + left >= p.cut.end : p.kind === "on" && p.next ? left >= p.next.end - p.next.start : left >= 2 * HOUR
-  return { kwh, left, ok, charging: p.on && st.charge > 150 && st.soc < 99 ? st.charge : 0 }
+  // On the grid and full, or left just under full by the inverter: the battery only waits.
+  return { kwh, left, ok, charging: 0, full: p.on && st.soc >= 95 && st.charge !== null && st.charge > -50 }
 }
 
 // ---------- words ----------
@@ -495,9 +531,9 @@ function blank(w, h, words) {
 }
 
 // Small signs for the cards: from the grid, and out of the battery.
-function sign(battery) {
+function sign(battery, hex = C.on) {
   const dc = canvas(12, 12)
-  if (!battery) fillShape(dc, BOLT, 0, 0, 0.75, C.on)
+  if (!battery) fillShape(dc, BOLT, 0, 0, 0.75, hex)
   else {
     fillRect(dc, 3.5, 0.5, 3, 2, 0.5, C.good)
     fillRect(dc, 1.5, 2, 7, 9, 1.8, C.good)
@@ -565,15 +601,39 @@ function batteryBlock(parent, d, b, bw, bh, w, big) {
     lineText(c, "Last seen", 12, C.dim, "semibold")
     return lineText(c, clock(st.at), big, C.ink, "bold")
   }
-  lineText(c, b.kwh ? "Battery lasts" : "Battery", 12, b.ok ? C.good : C.cut, "semibold")
-  lineText(c, b.kwh ? lasts(b.left) : "Empty", big, C.ink, "bold")
-  // Yellow: what the home uses now. Red: how long the grid has been off in this cut, or the last one, and what was used in it.
-  line(c, r => {
+  if (b.charging) {
+    const step = 5 * MIN, soon = Math.ceil((b.fullAt - Date.now()) / step) * step
+    lineText(c, "Full in", 12, b.ok ? C.good : C.cut, "semibold")
+    lineText(c, span(Math.max(step, soon)), big, C.ink, "bold")
+    line(c, r => {
+      picture(r, sign(false, C.good), 11, 11)
+      r.addSpacer(2)
+      text(r, "+" + watts(b.charging), 11, C.good, "semibold")
+    })
+    // When it is full, or how far it gets if a cut comes first.
+    if (b.atCut) return lineText(c, `${b.atCut}% by cut`, 11, b.ok ? C.dim : C.cut, "semibold")
+    return lineText(c, "at " + clock(Math.ceil(b.fullAt / step) * step), 11, C.dim, "semibold")
+  }
+  const past = d.past && d.past.v === 4 && d.past.ready ? d.past : null
+  const use = () => line(c, r => {
     picture(r, sign(false), 11, 11)
     r.addSpacer(2)
     text(r, watts(st.load), 11, C.on, "semibold")
   })
-  const cut = d.past && d.past.v === 4 && d.past.ready ? d.past.cut : null
+  if (b.full) {
+    // How long the last charge took, what the home uses now, and what went into the battery.
+    const fill = past && past.fill
+    lineText(c, fill ? "Charged in" : "Battery", 12, b.ok ? C.good : C.cut, "semibold")
+    lineText(c, fill ? span(Math.round(((fill.to || past.at) - fill.from) / (5 * MIN)) * 5 * MIN) : "Full", big, C.ink, "bold")
+    use()
+    if (fill) lineText(c, `+${fill.kwh.toFixed(1)} kWh`, 11, C.good, "semibold")
+    return
+  }
+  lineText(c, b.kwh ? "Battery lasts" : "Battery", 12, b.ok ? C.good : C.cut, "semibold")
+  lineText(c, b.kwh ? lasts(b.left) : "Empty", big, C.ink, "bold")
+  // Yellow: what the home uses now. Red: how long the grid has been off in this cut, or the last one, and what was used in it.
+  use()
+  const cut = past ? past.cut : null
   if (!cut) return
   const off = (cut.to || Date.now()) - cut.from, long = off >= 10 * HOUR ? Math.round(off / HOUR) + "h" : span(off)
   // One text, so that it shrinks evenly where the column is narrow.
