@@ -4,6 +4,7 @@
 
 const QUEUE = SETUP.group, YASNO_REGION = SETUP.region, YASNO_DSO = SETUP.dso
 const DEYE = "https://eu1-developer.deyecloud.com/v1.0"
+const SITE = "https://rickglobal95.github.io/SvitloVibe/"
 const REFRESH_MIN = 15
 
 // The inverter's own use, measured: what the battery gives, for a load that Deye shows.
@@ -853,16 +854,37 @@ async function present(family) {
   const w = buildWidget(family, await loadData(), Date.now())
   await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : w.presentLarge())
 }
+// Puts the newest version where the starter script keeps it, so that the widget runs it from its next refresh.
+async function update() {
+  const a = new Alert(), at = name => fm.joinPath(fm.libraryDirectory(), name), path = at("svitlo-code.js")
+  a.addAction("OK")
+  try {
+    const r = new Request(`${SITE}widget.js?t=${Date.now()}`)
+    r.timeoutInterval = 15
+    const code = await r.loadString()
+    if (r.response.statusCode !== 200 || !code.trimEnd().endsWith("// END OF SV" + "ITLO")) throw new Error("not whole")
+    const same = fm.fileExists(path) && fm.readString(path) === code
+    fm.writeString(path, code)
+    fm.writeString(at("svitlo-code-time"), String(Date.now()))
+    a.title = same ? "You have the newest version" : "Updated"
+    a.message = "Tap the widget on your Home Screen to refresh it."
+  } catch (e) {
+    a.title = "Could not update"
+    a.message = "Check the internet and try again."
+  }
+  await a.present()
+}
 async function menu() {
   for (;;) {
-    const m = new Alert(), items = [["Small", "small"], ["Medium", "medium"], ["Large", "large"], ["Set up again", "setup"], ["Forget the Deye login", "forget"]]
+    const m = new Alert(), items = [["Small", "small"], ["Medium", "medium"], ["Large", "large"], ["Update", "update"], ["Set up again", "setup"], ["Forget the Deye login", "forget"]]
     m.title = "SvitloVibe"
     m.message = `${YASNO_REGION === 3 ? "Dnipro and region" : "Kyiv"}, group ${QUEUE}`
     items.forEach(([label]) => m.addAction(label))
     m.addCancelAction("Close")
-    const i = await m.presentSheet()
+    const i = await m.present() // a sheet has no visible Close on new iPhones
     if (i === -1) return
     const what = items[i][1]
+    if (what === "update") { await update(); continue }
     if (what === "setup" || what === "forget") {
       if (Keychain.contains(KEY)) Keychain.remove(KEY)
       for (const p of [ranPath, cachePath]) if (fm.fileExists(p)) fm.remove(p)
