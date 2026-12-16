@@ -406,10 +406,17 @@ function charging(soc, watt, kwh) {
     levelAfter: ms => (ms >= steady + slow ? 100 : ms > steady ? knee + (100 - knee) * (ms - steady) / slow : soc + (SLOW_FROM - soc) * ms / steady),
   }
 }
-function batteryState(st, a, p, now) {
+// What the home used on average in the last cut of an hour or more, in W.
+function cutLoad(past) {
+  const c = past && past.cut, done = c && (c.to ? c : c.last)
+  return done && done.to - done.from >= HOUR ? done.kwh * 1000 / ((done.to - done.from) / HOUR) : 0
+}
+function batteryState(st, a, p, now, past) {
   if (!st || st.soc === null || st.load === null) return null
+  // On the grid Deye shows too little, often 0 W while the battery charges. Then at least the use of the last cut counts.
+  const load = p.on ? Math.max(st.load, cutLoad(past)) : st.load
   const kwh = Math.max(0, st.soc - a.reserve) / 100 * a.batteryKwh
-  const lastsFrom = k => k * 1000 / (st.load * LOAD_FACTOR + INVERTER_W) * HOUR, left = lastsFrom(kwh)
+  const lastsFrom = k => k * 1000 / (load * LOAD_FACTOR + INVERTER_W) * HOUR, left = lastsFrom(kwh)
   if (p.on && st.charge > CHARGING && st.soc < 100) {
     const c = charging(st.soc, st.charge, a.batteryKwh), full = Math.max(now, st.at + c.toFull)
     if (p.kind !== "on" || !p.next) return { kwh, left, ok: true, charging: st.charge, fullAt: full, atCut: null }
@@ -419,7 +426,7 @@ function batteryState(st, a, p, now) {
   }
   const ok = p.kind === "off" ? now + left >= p.cut.end : p.kind === "on" && p.next ? left >= p.next.end - p.next.start : left >= 2 * HOUR
   // On the grid and full, or left just under full by the inverter: the battery only waits.
-  return { kwh, left, ok, charging: 0, full: p.on && st.soc >= 95 && st.charge !== null && st.charge > -50 }
+  return { kwh, left, ok, charging: 0, full: p.on && st.soc >= 95 && st.charge !== null && st.charge > -150 }
 }
 
 // ---------- words ----------
@@ -784,8 +791,8 @@ function fillWidget(root, w, family, d, now) {
   const st = d.station
   root.backgroundColor = col(C.bg)
   w.setPadding(14, 16, 14, 16)
-  const p = powerState(d.schedule, d.stale ? null : st, now)
-  const b = d.account && !d.stale ? batteryState(st, d.account, p, now) : null
+  const p = powerState(d.schedule, d.stale ? null : st, now), past = d.account && d.past && d.past.v === PAST_V ? d.past : null
+  const b = d.account && !d.stale ? batteryState(st, d.account, p, now, past) : null
   root.refreshAfterDate = new Date(Math.min(now + REFRESH_MIN * MIN, Math.max(now + MIN, p.to || Infinity)))
 
   // Room between the paddings: iPhone SE and mini, the middle sizes, Plus and Max.
@@ -807,7 +814,6 @@ function fillWidget(root, w, family, d, now) {
 
   const days = d.schedule ? d.schedule.days : [], today = days.find(x => now >= x.start && now < x.end)
   const flag = b ? (b.ok ? C.good : C.cut) : C.ink, h = narrow ? 18 : 22
-  const past = d.account && d.past && d.past.v === PAST_V ? d.past : null
   const bar = (day, words) => {
     const real = family === "large" && day && day === today && past && past.ready ? realDay(past, day, now) : null
     if (day && day.known) picture(w, dayBar(day, now, full, h, flag, d.done, real, d.schedule), full, (day === today ? 17 : 3) + h + 14 + (real ? REAL_H : 0))
