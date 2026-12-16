@@ -165,7 +165,7 @@ async function fetchInverter(a) {
 
 // ---------- past days: energy from the grid and out of the battery ----------
 const CHUNK = 119 * HOUR // Deye takes 5 days at most in one request
-const POWERS = ["gridFrequency", "totalConsumptionPower", "batteryPower"], TOTALS = ["cumulativeEnergyPurchased", "totalDischargingEnergy"]
+const POWERS = ["gridFrequency", "totalConsumptionPower", "batteryPower", "soc"], TOTALS = ["cumulativeEnergyPurchased", "totalDischargingEnergy"]
 const PAST_V = 5 // the shape of what is kept of the past
 const dayNames = {}
 function dayKey(ms) {
@@ -203,7 +203,9 @@ function addSample(past, x) {
     past.turns.push([t, x.gridOn])
     countCut(past, t, x.gridOn)
   }
-  countFill(past, x.at - (gap <= 20 * MIN ? gap / 2 : 0), x.gridOn && charge > CHARGING)
+  const soc = typeof x.soc === "number" ? x.soc : null, was = gap <= 20 * MIN && typeof past.soc === "number" ? past.soc : soc
+  countFill(past, x.at - (gap <= 20 * MIN ? gap / 2 : 0), x.gridOn && charge > CHARGING, soc === null ? was : Math.min(was, soc))
+  past.soc = soc
   past.load = load
   past.charge = charge
   past.on = x.gridOn
@@ -222,12 +224,12 @@ function countCut(past, t, on) {
 }
 // The charge of now, or the last one. Pauses of less than 12 minutes do not end it, and top-ups of a full battery do not count.
 const CHARGING = 150, TOP_UP = 0.2 // W, kWh
-function countFill(past, t, on) {
+function countFill(past, t, on, soc) {
   const c = past.fill
   if (on) {
     if (!c || c.to) {
       if (c && t - c.to < 12 * MIN) c.to = null
-      else past.fill = { from: t, to: null, kwh: 0, last: c ? { ...c, last: null } : null }
+      else past.fill = { from: t, to: null, kwh: 0, soc, last: c ? { ...c, last: null } : null }
     }
   } else if (c && !c.to) {
     c.to = t
@@ -245,7 +247,7 @@ async function readDays(a, past, from, to) {
     for (const i of r.itemList || []) v[i.key] = num(i.value)
     if (at && typeof v.gridFrequency === "number") rows.push({
       at, gridOn: v.gridFrequency > 10, load: v.totalConsumptionPower, charge: -(v.batteryPower || 0),
-      bought: v.cumulativeEnergyPurchased, drawn: v.totalDischargingEnergy,
+      soc: v.soc, bought: v.cumulativeEnergyPurchased, drawn: v.totalDischargingEnergy,
     })
   }
   rows.sort((x, y) => x.at - y.at).forEach(x => addSample(past, x))
@@ -263,6 +265,13 @@ async function readPast(a, past, save) {
     past.seen = to
     save(past)
     if (late()) break
+  }
+  // A charge kept by an older version has no level at its start: look it up once.
+  const fill = past.fill
+  if (past.ready && fill && fill.soc === undefined) {
+    const part = emptyPast()
+    await readDays(a, part, fill.from - 30 * MIN, Math.min(now, fill.from + 30 * MIN))
+      .then(() => { fill.soc = part.fill ? part.fill.soc : null }, e => console.warn("Last charge: " + e.message))
   }
   if (past.ready) await readBack(a, past, now, late, save)
   const oldest = dayKey(now - 64 * DAY)
@@ -720,10 +729,11 @@ function batteryBlock(parent, d, b, bw, bh, w, big) {
     text(r, watts(st.load), 11, C.on, "semibold")
   })
   if (b.full) {
-    // How long the last charge took, what the home uses now, and what went into the battery.
-    const fill = past && past.fill
-    lineText(c, fill ? "Charged in" : "Battery", 12, b.ok ? C.good : C.cut, "semibold")
-    lineText(c, fill ? span(Math.round(((fill.to || past.at) - fill.from) / (5 * MIN)) * 5 * MIN) : "Full", big, C.ink, "bold")
+    // Where the last charge started and how long it took, what the home uses now, and what went into the battery.
+    const fill = past && past.fill, level = fill && typeof fill.soc === "number" ? Math.round(fill.soc) : null
+    const took = fill && span(Math.round(((fill.to || past.at) - fill.from) / (5 * MIN)) * 5 * MIN)
+    lineText(c, level !== null ? `${w < 96 ? "From" : "Charged from"} ${level}%` : fill ? "Charged in" : "Battery", 12, b.ok ? C.good : C.cut, "semibold")
+    lineText(c, level !== null ? "in " + took : took || "Full", big, C.ink, "bold")
     use()
     if (fill) lineText(c, `+${fill.kwh.toFixed(1)} kWh`, 11, C.good, "semibold")
     return
