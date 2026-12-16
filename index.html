@@ -84,7 +84,7 @@ const me = { city: "", dso: "", group: "", battery: "" }
 let at = "welcome", inst = 0
 const place = () => PLACES[me.city], groups = () => place().dsos[me.dso][1]
 const order = () => ["city", ...(me.city === "kyiv" ? [] : ["dso"]), "group", "battery", "install"]
-const total = () => order().length + 4
+const total = () => order().length + 5
 // The choices stand in the address, so that they stay when the page is opened again or in another browser.
 const keep = () => history.replaceState(null, "", "#" + [me.city, me.dso, me.group, me.battery, at === "install" ? inst : ""].filter(x => x !== "").join("/"))
 function restore() {
