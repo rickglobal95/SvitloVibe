@@ -110,7 +110,11 @@ async function deyeCall(a, path, body) {
     await login()
     j = await deyePost(path, body, a.token)
   }
-  if (!j || !j.success) throw new Error((j && j.msg) || "Deye did not answer")
+  if (!j || !j.success) {
+    const e = new Error((j && j.msg) || "Deye did not answer")
+    e.refused = !!j
+    throw e
+  }
   return j
 }
 
@@ -150,24 +154,34 @@ async function fetchInverter(a) {
 // ---------- past days: energy from the grid and out of the battery ----------
 const CHUNK = 119 * HOUR // Deye takes 5 days at most in one request
 const POWERS = ["gridFrequency", "totalConsumptionPower", "batteryPower"], TOTALS = ["cumulativeEnergyPurchased", "totalDischargingEnergy"]
+const PAST_V = 5 // the shape of what is kept of the past
 const dayNames = {}
 function dayKey(ms) {
   const h = Math.floor(ms / HOUR)
   if (!dayNames[h]) dayNames[h] = new Date(h * HOUR).toLocaleDateString("en-CA", { timeZone: ZONE, year: "numeric", month: "2-digit", day: "2-digit" })
   return dayNames[h]
 }
-// For each day: grid and battery, added up from the power readings, and Deye's own running totals at its last reading.
+const halfHours = ms => (Number(clock(Math.floor(ms / HOUR) * HOUR).slice(0, 2)) % 24 + ms % HOUR / HOUR) * 2 // since midnight
+const addDays = (key, n) => new Date(Date.parse(key + "T12:00:00Z") + n * DAY).toISOString().slice(0, 10)
+const emptyPast = () => ({ v: PAST_V, days: {}, turns: [], cut: null, load: 0, on: null, at: null, kw: null })
+// For each day: grid and battery, added up from the power readings, the grid by half hours, how many hours were read,
+// and Deye's own running totals at its last reading.
 function addSample(past, x) {
   if (past.at && x.at <= past.at) return
   const gap = past.at ? x.at - past.at : 0
   if (gap && gap <= 20 * MIN && past.kw) {
     const d = past.days[dayKey(past.at)]
     past.kw.forEach((kw, i) => { d.sum[i] += kw * gap / HOUR })
+    if (d.h) {
+      const i = Math.floor(halfHours(past.at))
+      d.h[i] = Math.round((d.h[i] + past.kw[0] * gap / HOUR) * 1e5) / 1e5
+      d.got = Math.round((d.got + gap / HOUR) * 1e4) / 1e4
+    }
     if (past.cut && !past.cut.to) past.cut.kwh += past.load / 1000 * gap / HOUR
     if (past.fill && !past.fill.to) past.fill.kwh += past.charge / 1000 * gap / HOUR
   }
   if (gap > 20 * MIN) countFill(past, past.at, false) // nobody knows what happened in between
-  const d = past.days[dayKey(x.at)] || (past.days[dayKey(x.at)] = { sum: [0, 0], total: [null, null] })
+  const d = past.days[dayKey(x.at)] || (past.days[dayKey(x.at)] = { sum: [0, 0], total: [null, null], h: Array(48).fill(0), got: 0 })
   ;[x.bought, x.drawn].forEach((v, i) => { if (v > 0) d.total[i] = v })
   const load = x.load || 0, charge = x.charge || 0
   past.kw = [x.gridOn ? Math.max(0, load + charge) / 1000 : 0, Math.max(0, -charge) / 1000]
@@ -208,38 +222,64 @@ function countFill(past, t, on) {
     if (c.kwh < TOP_UP) past.fill = c.last
   }
 }
-// Reads what is new since the last time. The first time it reads the whole month, in parts: a widget has little
+async function readDays(a, past, from, to) {
+  const read = points => deyeCall(a, "/device/historyRaw", {
+    deviceSn: a.deviceSn, startTimestamp: Math.floor(from / 1000), endTimestamp: Math.floor(to / 1000), measurePoints: points,
+  })
+  const j = await read([...POWERS, ...TOTALS]).catch(() => read(POWERS))
+  const rows = []
+  for (const r of j.dataList || []) {
+    const v = {}, at = toMs(r.time || r.collectionTime)
+    for (const i of r.itemList || []) v[i.key] = num(i.value)
+    if (at && typeof v.gridFrequency === "number") rows.push({
+      at, gridOn: v.gridFrequency > 10, load: v.totalConsumptionPower, charge: -(v.batteryPower || 0),
+      bought: v.cumulativeEnergyPurchased, drawn: v.totalDischargingEnergy,
+    })
+  }
+  rows.sort((x, y) => x.at - y.at).forEach(x => addSample(past, x))
+  return rows.length
+}
+// Reads what is new since the last time. The first time it reads 5 weeks, in parts: a widget has little
 // time for one run, so it goes on in the next one. save() keeps each part.
 async function readPast(a, past, save) {
-  const now = Date.now()
-  if (!past || past.v !== 4) past = { v: 4, days: {}, turns: [], cut: null, load: 0, on: null, at: null, kw: null, seen: now - 7 * CHUNK, ready: false }
+  const now = Date.now(), late = () => config.runsInWidget && Date.now() - now > 10000
+  if (!past || past.v !== PAST_V) past = { ...emptyPast(), seen: now - 7 * CHUNK, back: now - 7 * CHUNK, ready: false }
   for (;;) {
     const from = Math.max(past.at || 0, past.seen || 0), to = Math.min(now, from + CHUNK)
-    if (to - from >= 4 * MIN) {
-      const read = points => deyeCall(a, "/device/historyRaw", {
-        deviceSn: a.deviceSn, startTimestamp: Math.floor(from / 1000), endTimestamp: Math.floor(to / 1000), measurePoints: points,
-      })
-      const j = await read([...POWERS, ...TOTALS]).catch(() => read(POWERS))
-      const rows = []
-      for (const r of j.dataList || []) {
-        const v = {}, at = toMs(r.time || r.collectionTime)
-        for (const i of r.itemList || []) v[i.key] = num(i.value)
-        if (at && typeof v.gridFrequency === "number") rows.push({
-          at, gridOn: v.gridFrequency > 10, load: v.totalConsumptionPower, charge: -(v.batteryPower || 0),
-          bought: v.cumulativeEnergyPurchased, drawn: v.totalDischargingEnergy,
-        })
-      }
-      rows.sort((x, y) => x.at - y.at).forEach(x => addSample(past, x))
-    }
+    if (to - from >= 4 * MIN) await readDays(a, past, from, to)
     if (to >= now) { past.ready = true; break }
     past.seen = to
     save(past)
-    if (config.runsInWidget && Date.now() - now > 10000) break
+    if (late()) break
   }
-  const oldest = dayKey(now - 40 * DAY)
+  if (past.ready) await readBack(a, past, now, late, save)
+  const oldest = dayKey(now - 64 * DAY)
   for (const k of Object.keys(past.days)) if (k < oldest) delete past.days[k]
   past.turns = past.turns.filter(t => t[0] > now - 3 * DAY)
   return past
+}
+// Then, from there back to the 1st of last month, for the comparison. It stops where Deye has nothing older.
+async function readBack(a, past, now, late, save) {
+  const first = Date.parse(lastMonth(dayKey(now)) + "T00:00:00Z") - 3 * HOUR
+  while (past.back > first && !late()) {
+    const from = Math.max(first, past.back - CHUNK), part = emptyPast()
+    let found = 0
+    try { found = await readDays(a, part, from, past.back) } catch (e) {
+      console.warn("Last month: " + e.message)
+      if (!e.refused) return
+      past.backFails = (past.backFails || 0) + 1
+      if (past.backFails < 2) return
+    }
+    for (const [k, d] of Object.entries(part.days)) {
+      const has = past.days[k]
+      if (!has) { past.days[k] = d; continue }
+      d.sum.forEach((v, i) => { has.sum[i] += v })
+      d.h.forEach((v, i) => { has.h[i] += v })
+      has.got += d.got
+    }
+    past.back = found ? from : 0
+    save(past)
+  }
 }
 // Today, this week from Monday, and this month from the 1st: a name and the first day of each.
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
@@ -248,19 +288,58 @@ function periods(now) {
   const monday = new Date(t - (new Date(t).getUTCDay() + 6) % 7 * DAY).toISOString().slice(0, 10)
   return [["Today", today], ["Week", monday], [MONTHS[Number(today.slice(5, 7)) - 1], today.slice(0, 8) + "01"]]
 }
-// kWh [from the grid, out of the battery] from that day until now.
-function energy(past, first, now) {
-  const last = dayKey(now), out = [0, 0], before = [null, null]
+// Each day's kWh [from the grid, out of the battery], and whether that is the whole day.
+function dailyUse(past) {
+  const out = {}, before = [null, null]
   for (const k of Object.keys(past.days).sort()) {
-    const d = past.days[k]
-    for (const i of [0, 1]) {
+    const d = past.days[k], steps = [false, false]
+    const used = [0, 1].map(i => {
       const step = d.total[i] !== null && before[i] !== null ? d.total[i] - before[i] : -1
-      const used = step >= 0 && step < 300 ? step : d.sum[i] // without running totals: the sum of the readings
-      if (k >= first && k <= last) out[i] += used
-      before[i] = d.total[i] !== null ? d.total[i] : before[i] === null ? null : before[i] + used
-    }
+      steps[i] = step >= 0 && step < 300
+      const v = steps[i] ? step : d.sum[i] // without running totals: the sum of the readings
+      before[i] = d.total[i] !== null ? d.total[i] : before[i] === null ? null : before[i] + v
+      return v
+    })
+    out[k] = { used, whole: d.got >= 20 || (steps[0] && !!past.days[addDays(k, -1)]) }
   }
   return out
+}
+// From that day until now.
+function energy(past, first, now) {
+  const last = dayKey(now), out = [0, 0]
+  for (const [k, { used }] of Object.entries(dailyUse(past))) if (k >= first && k <= last) used.forEach((v, i) => { out[i] += v })
+  return out
+}
+const lastMonth = key => addDays(key.slice(0, 8) + "01", -1).slice(0, 8) + "01"
+// What came from the grid in the same part of yesterday, last week and last month: [kWh or null, its name].
+function before(past, now) {
+  const use = dailyUse(past), today = dayKey(now), [, [, monday]] = periods(now)
+  const sofar = past.at && dayKey(past.at) === today ? halfHours(past.at) : 0
+  const part = k => {
+    if (!use[k] || !use[k].whole) return null
+    const h = past.days[k].h || [], all = h.reduce((n, v) => n + v, 0), full = Math.floor(sofar)
+    const done = h.reduce((n, v, i) => n + (i < full ? v : i === full ? v * (sofar - full) : 0), 0)
+    return use[k].used[0] * (all ? done / all : sofar / 48)
+  }
+  const until = (first, last, cut) => {
+    let n = 0
+    for (let k = first; k <= last; k = addDays(k, 1)) {
+      const v = k === last && cut ? part(k) : use[k] && use[k].whole ? use[k].used[0] : null
+      if (v === null) return null
+      n += v
+    }
+    return n
+  }
+  const first = lastMonth(today), end = addDays(today.slice(0, 8) + "01", -1), same = first.slice(0, 8) + today.slice(8)
+  const name = MONTHS[Number(first.slice(5, 7)) - 1], exact = until(first, same > end ? end : same, same <= end)
+  // Where Deye does not have the whole time: what the days that it has come to, on average.
+  const known = Object.keys(use).filter(k => k >= first && k <= end && use[k].whole)
+  const usual = known.length < 5 ? null : known.reduce((n, k) => n + use[k].used[0], 0) / known.length * (Number(today.slice(8)) - 1 + sofar / 48)
+  return [
+    [part(addDays(today, -1)), "yesterday"],
+    [until(addDays(monday, -7), addDays(today, -7), true), "last week"],
+    exact === null ? [usual, name.slice(0, 3) + " average"] : [exact, name],
+  ]
 }
 
 // What the grid really did on this day: [from, to, on] until the last reading.
@@ -615,7 +694,7 @@ function batteryBlock(parent, d, b, bw, bh, w, big) {
     if (b.atCut) return lineText(c, `${b.atCut}% by cut`, 11, b.ok ? C.dim : C.cut, "semibold")
     return lineText(c, "at " + clock(Math.ceil(b.fullAt / step) * step), 11, C.dim, "semibold")
   }
-  const past = d.past && d.past.v === 4 && d.past.ready ? d.past : null
+  const past = d.past && d.past.v === PAST_V && d.past.ready ? d.past : null
   const use = () => line(c, r => {
     picture(r, sign(false), 11, 11)
     r.addSpacer(2)
@@ -642,10 +721,14 @@ function batteryBlock(parent, d, b, bw, bh, w, big) {
 }
 
 // Three cards, today, this week and this month: what the grid cost, then kWh from the grid and out of the battery.
-function energyCards(parent, past, now, full, h) {
+// Money and kWh of today, this week and this month, and the difference to the same time before. Tall: with two bars, now and before.
+function energyCards(parent, past, now, full, h, tall) {
   const s = row(parent, 8), w = Math.floor((full - 16) / 3), fine = v => (v < 99.95 ? v.toFixed(1) : String(Math.round(v)))
-  for (const [name, first] of periods(now)) {
-    const used = energy(past, first, now), c = s.addStack(), pad = h < 84 ? 4 : 7
+  const was = before(past, now), money = kwh => Math.round(kwh * PRICE)
+  periods(now).forEach(([name, first], n) => {
+    const used = energy(past, first, now), c = s.addStack(), pad = h < 84 ? 4 : tall ? 8 : 7, [old, oldName] = was[n]
+    const diff = old === null ? null : money(used[0]) - money(old), hex = !diff ? C.dim : diff > 0 ? C.cut : C.good
+    const words = diff === null ? "–" : diff ? `${diff > 0 ? "+" : "−"}${Math.abs(diff)} ₴` : "Same"
     c.layoutVertically()
     c.size = new Size(w, h)
     c.backgroundColor = col(C.card)
@@ -653,17 +736,29 @@ function energyCards(parent, past, now, full, h) {
     c.setPadding(pad, 9, pad, 9)
     lineText(c, name, 11.5, C.dim, "semibold")
     line(c, r => {
-      text(r, String(Math.round(used[0] * PRICE)), 20, C.ink, "bold")
+      text(r, String(money(used[0])), 20, C.ink, "bold")
       r.addSpacer(3)
       text(r, "₴", 13, C.on, "bold")
     })
     if (h >= 84) c.addSpacer(3)
-    used.forEach((kwh, i) => line(c, r => {
+    used.forEach((kwh, i) => {
+      const r = row(c)
       picture(r, sign(i === 1), 12, 12)
       r.addSpacer(2)
       text(r, fine(kwh), 12, C.ink, "semibold")
-    }))
-  }
+      r.addSpacer()
+      if (!tall && !i && diff !== null) text(r, words, h < 84 ? 9.5 : 12, hex, "bold")
+    })
+    if (!tall) return
+    c.addSpacer()
+    lineText(c, words, 15, hex, "bold")
+    lineText(c, "vs " + oldName, 10.5, C.dim)
+    c.addSpacer(4)
+    const bw = w - 18, dc = canvas(bw, 11), top = Math.max(used[0], old || 0, 0.01)
+    fillRect(dc, 0, 0, Math.max(4, bw * used[0] / top), 4, 2, C.on)
+    if (old !== null) fillRect(dc, 0, 6.5, Math.max(4, bw * old / top), 4, 2, C.dim, 0.55)
+    picture(c, dc.getImage(), bw, 11)
+  })
 }
 
 // A tap anywhere refreshes the widget in place (Scriptable 1.8 and later). If that is not possible,
@@ -702,7 +797,7 @@ function fillWidget(root, w, family, d, now) {
     line(w, r => batteryBlock(r, d, b, 32, narrow ? 58 : 62, room - 39, narrow ? 17 : 19))
     return
   }
-  const full = narrow ? 286 : sw >= 428 && sw < 600 ? 330 : 304
+  const full = narrow ? 286 : sw >= 440 && sw < 600 ? 344 : sw >= 428 && sw < 600 ? 330 : 304
   const D = narrow ? 52 : 56, B = narrow ? 36 : 40, words = full - D - B - 14
   const top = row(w)
   powerBlock(top, p, now, D, Math.floor(words * 0.5), d.done && !(d.schedule && d.schedule.days.some(x => x.known && now >= x.start && now < x.end)))
@@ -712,7 +807,7 @@ function fillWidget(root, w, family, d, now) {
 
   const days = d.schedule ? d.schedule.days : [], today = days.find(x => now >= x.start && now < x.end)
   const flag = b ? (b.ok ? C.good : C.cut) : C.ink, h = narrow ? 18 : 22
-  const past = d.account && d.past && d.past.v === 4 ? d.past : null
+  const past = d.account && d.past && d.past.v === PAST_V ? d.past : null
   const bar = (day, words) => {
     const real = family === "large" && day && day === today && past && past.ready ? realDay(past, day, now) : null
     if (day && day.known) picture(w, dayBar(day, now, full, h, flag, d.done, real, d.schedule), full, (day === today ? 17 : 3) + h + 14 + (real ? REAL_H : 0))
@@ -720,16 +815,20 @@ function fillWidget(root, w, family, d, now) {
   }
   if (family === "medium") return bar(today, "no schedule yet")
 
-  const cardH = narrow ? 75 : 84
-  if (past && past.ready) energyCards(w, past, now, full, cardH)
-  else picture(w, blank(full, cardH - 8, past ? "Reading your past month" : d.account ? "No past days yet" : "Connect Deye to see past days"), full, cardH)
+  // Until tomorrow is published, the comparison has its room.
+  const tomorrow = days.find(x => x.start > now), open = !tomorrow || !tomorrow.known, low = narrow ? 75 : 84
+  if (past && past.ready) energyCards(w, past, now, full, !open ? low : narrow ? 133 : sw >= 428 ? 150 : 140, open)
+  else picture(w, blank(full, low - 8, past ? "Reading your past month" : d.account ? "No past days yet" : "Connect Deye to see past days"), full, low)
   w.addSpacer()
-  const tomorrow = days.find(x => x.start > now)
-  lineText(w, "Today", 13, C.ink, "semibold")
+  const head = row(w)
+  text(head, "Today", 13, C.ink, "semibold")
+  head.addSpacer()
+  if (open && d.schedule) text(head, tomorrow && tomorrow.status === "EmergencyShutdowns" ? "Tomorrow suspended" : "Tomorrow not published yet", 11, C.dim)
   bar(today, "no schedule yet")
+  if (open) return
   w.addSpacer(5)
   lineText(w, "Tomorrow", 13, C.ink, "semibold")
-  bar(tomorrow, "not published yet")
+  bar(tomorrow, "")
 }
 
 // ---------- data for one run ----------
